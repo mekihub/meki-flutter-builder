@@ -1,0 +1,51 @@
+name: Build telegram-bot-api
+
+on:
+  workflow_dispatch:
+    inputs:
+      static:
+        description: "Build static (disarankan, jalan di hampir semua hosting)"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make git zlib1g-dev libssl-dev gperf cmake g++
+
+      - name: Clone telegram-bot-api
+        run: git clone --recursive --depth 1 https://github.com/tdlib/telegram-bot-api.git
+
+      - name: Build
+        working-directory: telegram-bot-api
+        run: |
+          mkdir build && cd build
+          if [ "${{ inputs.static }}" = "true" ]; then
+            cmake -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_EXE_LINKER_FLAGS="-static" \
+              -DOPENSSL_USE_STATIC_LIBS=TRUE \
+              -DZLIB_USE_STATIC_LIBS=TRUE ..
+          else
+            cmake -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" ..
+          fi
+          cmake --build . --target telegram-bot-api -j"$(nproc)"
+          strip telegram-bot-api
+
+      - name: Verify binary
+        working-directory: telegram-bot-api/build
+        run: |
+          file telegram-bot-api
+          ldd telegram-bot-api || true
+          ./telegram-bot-api --version || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-bot-api-linux-x86_64
+          path: telegram-bot-api/build/telegram-bot-api
+          if-no-files-found: error
