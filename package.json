@@ -1,0 +1,16 @@
+{
+  "name": "meki-flutter-builder-bot",
+  "version": "3.0.0",
+  "private": true,
+  "description": "MEKI Flutter Builder using Telegram Local Bot API and GitHub Releases/Actions",
+  "main": "src/bot.js",
+  "scripts": {
+    "start": "bash start.sh",
+    "bot": "node src/bot.js",
+    "check": "node --check src/bot.js"
+  },
+  "dependencies": {
+    "node-telegram-bot-api": "^0.66.0",
+    "yauzl": "^3.2.0"
+  }
+}
