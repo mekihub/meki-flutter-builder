@@ -1,0 +1,114 @@
+name: MEKI Flutter APK Builder
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        description: Telegram chat ID
+        required: true
+        type: string
+      message_id:
+        description: Telegram progress message ID
+        required: true
+        type: string
+      release_tag:
+        description: Temporary GitHub Release tag containing project.zip
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Download ZIP and build APK
+        shell: bash
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ inputs.chat_id }}
+          TG_MSG: ${{ inputs.message_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+          LOG="$RUNNER_TEMP/MEKI-BUILD-ERROR.txt"
+          ZIP="$RUNNER_TEMP/project.zip"
+          ROOT="$RUNNER_TEMP/project"
+          : > "$LOG"
+          LABEL="Menyiapkan build"
+          LAST=""
+          esc(){ printf '%s' "$1" | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g'; }
+          update(){
+            local pct="$1" label="$2"; local n=$((pct/10)); local bar
+            bar="$(printf '%*s' "$n" ''|tr ' ' '▰')$(printf '%*s' "$((10-n))" ''|tr ' ' '░')"
+            local tail safe body
+            tail="$(tail -n 5 "$LOG" 2>/dev/null | tr -cd '\11\12\15\40-\176' | cut -c1-180)"
+            safe="$(esc "$tail")"
+            body="<blockquote>${pct}% ${bar}
+${label}"
+            [[ -z "$safe" ]] || body+=$'\n\n'"${safe}"
+            body+="</blockquote>"
+            [[ "$body" == "$LAST" ]] && return
+            LAST="$body"
+            curl -fsS --max-time 20 -X POST "https://api.telegram.org/bot${TG_TOKEN}/editMessageText" --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "message_id=${TG_MSG}" --data-urlencode "text=${body}" --data-urlencode 'parse_mode=HTML' >/dev/null || true
+          }
+          step(){
+            local start="$1" end="$2" label="$3"; shift 3; LABEL="$label"
+            "$@" >>"$LOG" 2>&1 & local pid=$! p="$start"
+            while kill -0 "$pid" 2>/dev/null; do update "$p" "$LABEL"; ((p<end)) && p=$((p+1)); sleep 4; done
+            wait "$pid"; update "$end" "$LABEL"
+          }
+          fail(){
+            local code=$?; trap - ERR
+            printf '\nBUILD ERROR exit=%s\nTahap: %s\n' "$code" "$LABEL" >>"$LOG"
+            local err; err="$(grep -Ei -m 12 'error:|exception|failed|failure|not found|could not|unable|fatal|denied|invalid' "$LOG"|tail -n 10 || true)"
+            [[ -n "$err" ]] || err="Tidak ditemukan baris error eksplisit. Lihat log lengkap."
+            local safe; safe="$(esc "$err")"
+            local body="<blockquote>BUILD GAGAL\n\nBagian: $(esc "$LABEL")\n\nError terdeteksi:\n${safe}\n\nLog lengkap terlampir.</blockquote>"
+            curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${TG_TOKEN}/editMessageText" --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "message_id=${TG_MSG}" --data-urlencode "text=${body}" --data-urlencode 'parse_mode=HTML' >/dev/null || true
+            curl -sS --max-time 180 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" -F "chat_id=${TG_CHAT}" -F "document=@${LOG};filename=MEKI-BUILD-ERROR.txt" -F 'caption=<blockquote>Detail error dan log lengkap proses build.</blockquote>' -F 'parse_mode=HTML' >/dev/null || true
+            exit "$code"
+          }
+          trap fail ERR
+          LABEL="Mencari GitHub Release asset"
+          RELEASE_JSON="$RUNNER_TEMP/release.json"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GH_REPO/releases/tags/$RELEASE_TAG" -o "$RELEASE_JSON"
+          ASSET_ID="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(a["id"] for a in d["assets"] if a["name"]=="project.zip"))' "$RELEASE_JSON")"
+          step 14 20 "Mengunduh ZIP project" curl -fL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' "https://api.github.com/repos/$GH_REPO/releases/assets/$ASSET_ID" -o "$ZIP"
+          mkdir -p "$ROOT"
+          step 22 30 "Mengekstrak project Flutter" unzip -q "$ZIP" -d "$ROOT"
+          PUBSPEC="$(find "$ROOT" -name pubspec.yaml -not -path '*/.dart_tool/*' -print -quit)"
+          [[ -n "$PUBSPEC" ]] || { echo 'ERROR: pubspec.yaml tidak ditemukan.' >>"$LOG"; false; }
+          cd "$(dirname "$PUBSPEC")"
+          [[ -f lib/main.dart ]] || { echo 'ERROR: lib/main.dart tidak ditemukan.' >>"$LOG"; false; }
+          step 32 40 "Flutter doctor" flutter doctor -v
+          step 42 58 "Mengunduh dependency" flutter pub get
+          if [[ ! -d android ]]; then step 60 66 "Menyiapkan platform Android" flutter create --platforms=android .; fi
+          step 68 91 "Build APK release" flutter build apk --release
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          [[ -f "$APK" ]] || { echo "ERROR: APK tidak ditemukan: $APK" >>"$LOG"; false; }
+          LABEL="Mengirim APK ke Telegram"; update 96 "$LABEL"
+          curl -fsS --max-time 180 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" -F "chat_id=${TG_CHAT}" -F "document=@${APK}" -F 'caption=<blockquote>Build Flutter berhasil. APK release siap diunduh.</blockquote>' -F 'parse_mode=HTML' >/dev/null
+          update 100 "Build selesai"
+          echo 'BUILD SUCCESSFUL' >>"$LOG"
+      - name: Delete temporary release asset
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set +e
+          RID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GH_REPO/releases/tags/$RELEASE_TAG" | python -c 'import json,sys;print(json.load(sys.stdin).get("id",""))')
+          [ -z "$RID" ] || curl -sS -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GH_REPO/releases/$RID" >/dev/null
